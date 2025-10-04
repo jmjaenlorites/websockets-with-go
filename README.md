@@ -1,59 +1,41 @@
-# 🧩 Hito 0 — Servidor TCP básico (Echo)
+# 🧩 Hito 1 — Handshake HTTP → WebSocket
 
 ## 🎯 Objetivo
-El propósito de este primer hito es crear la base sobre la que construiremos el servidor WebSocket desde cero.  
-Implementaremos un servidor TCP simple capaz de aceptar conexiones y responder con un **echo** de los mensajes recibidos.
+El propósito de este hito es implementar el **handshake de WebSocket**, que es el proceso mediante el cual una conexión HTTP estándar se "actualiza" a una conexión WebSocket persistente.
 
 ## 🧠 Qué se aprende en este hito
-- Cómo escuchar un puerto TCP con `net.Listen`.
-- Qué es un *listener* y qué representa un `net.Conn`.
-- Cómo usar **goroutines** para manejar múltiples conexiones concurrentes.
-- Qué hace `defer` y cómo asegurar que una conexión se cierre correctamente.
-- Cómo leer datos del cliente (stream de bytes) y decidir cuándo un mensaje está completo.
-- Cómo escribir una respuesta al cliente y mantener el socket abierto.
+- Cómo leer y parsear una **petición HTTP** entrante.
+- Validar las cabeceras (`headers`) clave para una negociación WebSocket: `Upgrade`, `Connection`, `Sec-WebSocket-Key`, etc.
+- Qué es y para qué sirve la cabecera `Sec-WebSocket-Key`.
+- Cómo generar la respuesta `Sec-WebSocket-Accept` utilizando los algoritmos **SHA-1** y **Base64**.
+- Cómo construir y enviar una respuesta `HTTP/1.1 101 Switching Protocols` para confirmar la actualización.
+- Mantener la conexión abierta tras el handshake para la futura comunicación bidireccional.
 
 ## ⚙️ Estructura del proyecto
 ```
 websockets-with-go/
-├── cmd/
-│   └── server/
-│       └── main.go       # Punto de entrada: servidor TCP básico
-├── internal/
-│   └── netutil/          # (opcional) utilidades de red y lectura
+├── go.mod
+├── main.go       # Lógica del servidor y handshake
 └── README.md
 ```
 
 ## 🚀 Comportamiento esperado
 1. El servidor escucha en el puerto `:8080`.
-2. Cuando un cliente se conecta, se lanza una nueva goroutine que maneja esa conexión.
-3. El servidor lee datos hasta detectar un salto de línea (`\n`).
-4. Responde con el mismo texto, precedido opcionalmente de “echo:”.
-5. Cuando el cliente se desconecta, el servidor lo detecta y libera el recurso.
+2. Cuando un cliente se conecta, el servidor lee la petición HTTP inicial.
+3. Valida que la petición contenga las cabeceras necesarias para un upgrade a WebSocket.
+4. Si la validación es exitosa, calcula la clave `Sec-WebSocket-Accept` a partir de la `Sec-WebSocket-Key` del cliente.
+5. Responde con un código de estado `101 Switching Protocols` y las cabeceras correspondientes.
+6. La conexión TCP subyacente se mantiene abierta, lista para el intercambio de frames de WebSocket.
+7. Si no es una petición WebSocket válida, responde con un `400 Bad Request`.
 
 ## 🧪 Cómo probarlo
-En una terminal:
-```bash
-go run ./cmd/server
-```
+Dado que el servidor ahora espera un handshake de WebSocket, no podemos usar `nc` como antes. La forma más sencilla de probarlo es con `wscat -c ws://localhosy:8080/`
 
-En otra:
-```bash
-nc localhost 8080
-```
-
-Escribe cualquier línea y presiona *Enter*.  
-El servidor debe responder con el mismo mensaje.
-
-Salida esperada:
-```
-> hola
-< echo: hola
-```
+Si todo va bien, deberías ver el mensaje de "Conexión WebSocket establecida correctamente" en la consola.
 
 ## 🧱 Qué viene después
-En el **Hito 1**, sobre esta misma base:
-- Añadiremos la lógica para leer y parsear una **petición HTTP**.
-- Implementaremos el **handshake HTTP → WebSocket**.
-- Mantendremos la conexión viva para intercambiar frames binarios.
-
----
+En el **Hito 2**, sobre esta misma base:
+- Implementaremos el **enmarcado de datos** (framing).
+- Aprenderemos a leer y decodificar los frames que envíe el cliente.
+- Enviaremos nuestros propios frames de texto al cliente.
+- Manejaremos el cierre de la conexión iniciado por el cliente.
