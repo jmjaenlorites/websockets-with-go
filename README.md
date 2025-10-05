@@ -14,8 +14,10 @@ Construir un **hub de broadcast con rooms** para que varios clientes WebSocket i
 ## ⚙️ Estructura del proyecto
 ```
 websockets-with-go/
+├── main.go                     # Arranque del listener y wiring del hub
+├── internal/hub/*.go           # Hub, clientes, conexión, timers
+├── internal/protocol/*.go      # Handshake HTTP y parsing de frames
 ├── go.mod
-├── main.go   # Handshake, hub, cliente, control frames y broadcast
 └── README.md
 ```
 
