@@ -1,41 +1,64 @@
-# 🧩 Hito 1 — Handshake HTTP → WebSocket
+# 🧩 Hito 2 — Decodificación de Frames y Echo
 
 ## 🎯 Objetivo
-El propósito de este hito es implementar el **handshake de WebSocket**, que es el proceso mediante el cual una conexión HTTP estándar se "actualiza" a una conexión WebSocket persistente.
+El propósito de este hito es implementar la lógica para leer, decodificar y responder a los **frames de WebSocket**. Un frame es la unidad básica de datos en el protocolo WebSocket y tiene una estructura binaria específica que debemos interpretar.
+
+En este hito, leeremos los frames que nos envíe el cliente, los decodificaremos y responderemos con un "eco", es decir, enviaremos de vuelta el mismo contenido.
 
 ## 🧠 Qué se aprende en este hito
-- Cómo leer y parsear una **petición HTTP** entrante.
-- Validar las cabeceras (`headers`) clave para una negociación WebSocket: `Upgrade`, `Connection`, `Sec-WebSocket-Key`, etc.
-- Qué es y para qué sirve la cabecera `Sec-WebSocket-Key`.
-- Cómo generar la respuesta `Sec-WebSocket-Accept` utilizando los algoritmos **SHA-1** y **Base64**.
-- Cómo construir y enviar una respuesta `HTTP/1.1 101 Switching Protocols` para confirmar la actualización.
-- Mantener la conexión abierta tras el handshake para la futura comunicación bidireccional.
+- Cómo leer y parsear la **estructura binaria de un frame** de WebSocket.
+- Interpretar los bits clave de la cabecera: `FIN`, `OPCODE`, `MASK` y `Payload length`.
+- Manejar las **longitudes de payload extendidas** (cuando el campo de 7 bits no es suficiente).
+- Leer la **clave de enmascaramiento** (`masking key`) que los clientes deben usar.
+- Aplicar la operación `XOR` para **desenmascarar el payload** y obtener los datos originales.
+- Construir un frame de respuesta sin enmascarar (`MASK=0`), como requiere el protocolo para los mensajes del servidor.
+- Mantener la conexión abierta para un intercambio continuo de mensajes.
 
 ## ⚙️ Estructura del proyecto
+La estructura no cambia respecto al hito anterior. Toda la lógica reside en `main.go`.
+
 ```
 websockets-with-go/
 ├── go.mod
-├── main.go       # Lógica del servidor y handshake
+├── main.go       # Lógica del servidor, handshake y decodificación de frames
 └── README.md
 ```
 
 ## 🚀 Comportamiento esperado
-1. El servidor escucha en el puerto `:8080`.
-2. Cuando un cliente se conecta, el servidor lee la petición HTTP inicial.
-3. Valida que la petición contenga las cabeceras necesarias para un upgrade a WebSocket.
-4. Si la validación es exitosa, calcula la clave `Sec-WebSocket-Accept` a partir de la `Sec-WebSocket-Key` del cliente.
-5. Responde con un código de estado `101 Switching Protocols` y las cabeceras correspondientes.
-6. La conexión TCP subyacente se mantiene abierta, lista para el intercambio de frames de WebSocket.
-7. Si no es una petición WebSocket válida, responde con un `400 Bad Request`.
+1. El servidor completa el handshake de WebSocket como en el hito anterior.
+2. Tras el handshake, el servidor entra en un bucle para leer frames de datos.
+3. Por cada frame recibido del cliente:
+    a. Lee y decodifica la cabecera del frame.
+    b. Extrae la longitud del payload y la masking key.
+    c. Lee el payload y lo desenmascara aplicando el algoritmo XOR.
+    d. Construye un nuevo frame de texto (`OPCODE=1`) con el mismo payload.
+    e. Envía el nuevo frame al cliente.
+4. La conexión permanece abierta, permitiendo múltiples intercambios de mensajes.
 
 ## 🧪 Cómo probarlo
-Dado que el servidor ahora espera un handshake de WebSocket, no podemos usar `nc` como antes. La forma más sencilla de probarlo es con `wscat -c ws://localhosy:8080/`
+Puedes usar `wscat` para conectar con el servidor. Una vez conectado, cualquier texto que escribas y envíes deberá ser devuelto por el servidor.
 
-Si todo va bien, deberías ver el mensaje de "Conexión WebSocket establecida correctamente" en la consola.
+En una terminal, ejecuta el servidor:
+```bash
+go run main.go
+```
+
+En otra terminal, conéctate con `wscat`:
+```bash
+wscat -c ws://localhost:8080/
+```
+
+Salida esperada en `wscat`:
+```
+Connected (press CTRL+C to quit)
+> hola
+< hola
+> este es un mensaje de prueba
+< este es un mensaje de prueba
+```
 
 ## 🧱 Qué viene después
-En el **Hito 2**, sobre esta misma base:
-- Implementaremos el **enmarcado de datos** (framing).
-- Aprenderemos a leer y decodificar los frames que envíe el cliente.
-- Enviaremos nuestros propios frames de texto al cliente.
-- Manejaremos el cierre de la conexión iniciado por el cliente.
+En el **Hito 3**:
+- Implementaremos un **hub central** para gestionar múltiples clientes.
+- Reenviaremos los mensajes de un cliente a todos los demás clientes conectados (broadcast).
+- Manejaremos la conexión y desconexión de clientes de forma segura.
