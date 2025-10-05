@@ -41,6 +41,11 @@ const (
 	pingReasonTimeout     = "pong timeout"
 )
 
+const (
+	outboundQueueSize = 64
+	writeWait         = 10 * time.Second
+)
+
 type WebSocketFrame struct {
 	fin           bool
 	rsv1          bool
@@ -214,7 +219,204 @@ func (c *connectionContext) startPingLoop(interval, timeout time.Duration, onFai
 	}()
 }
 
+type broadcastMessage struct {
+	sender  *client
+	payload []byte
+}
+
+type client struct {
+	ctx        *connectionContext
+	hub        *hub
+	send       chan []byte
+	once       sync.Once
+	remoteAddr string
+}
+
+func newClient(ctx *connectionContext, hub *hub) *client {
+	return &client{
+		ctx:        ctx,
+		hub:        hub,
+		send:       make(chan []byte, outboundQueueSize),
+		remoteAddr: ctx.conn.RemoteAddr().String(),
+	}
+}
+
+func (c *client) start() {
+	c.ctx.startPingLoop(pingInterval, pongTimeout, func(reason string) {
+		log.Printf("ping watchdog triggered (%s) for %s\n", reason, c.remoteAddr)
+		if err := sendCloseFrame(c.ctx, closeStatusGoingAway, []byte(reason)); err != nil {
+			log.Printf("error sending close frame to %s: %v\n", c.remoteAddr, err)
+		}
+		c.close()
+	})
+	go c.writePump()
+	c.readPump()
+}
+
+func (c *client) readPump() {
+	defer c.close()
+
+	for {
+		frame, err := getWebSocketFrame(c.ctx.reader)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				log.Printf("error reading websocket frame from %s: %v\n", c.remoteAddr, err)
+			}
+			return
+		}
+		if err := validateWebSocketFrame(frame); err != nil {
+			log.Printf("invalid websocket frame from %s: %v\n", c.remoteAddr, err)
+			if err := sendCloseFrame(c.ctx, closeStatusProtocolError, []byte(err.Error())); err != nil {
+				log.Printf("error sending protocol error close to %s: %v\n", c.remoteAddr, err)
+			}
+			return
+		}
+
+		switch frame.opcode {
+		case webSocketOpcodeClose:
+			c.ctx.markCloseReceived()
+			if err := handleCloseHandshake(c.ctx, frame); err != nil {
+				log.Printf("error during close handshake with %s: %v\n", c.remoteAddr, err)
+			}
+			return
+		case webSocketOpcodePing:
+			if err := handlePing(c.ctx, frame); err != nil {
+				log.Printf("error handling ping frame from %s: %v\n", c.remoteAddr, err)
+				if err := sendCloseFrame(c.ctx, closeStatusInternalError, []byte(err.Error())); err != nil {
+					log.Printf("error sending close after ping failure to %s: %v\n", c.remoteAddr, err)
+				}
+				return
+			}
+			continue
+		case webSocketOpcodePong:
+			c.ctx.handlePong(frame.payload)
+			continue
+		}
+
+		if c.ctx.isClosing() {
+			continue
+		}
+
+		if frame.opcode == webSocketOpcodeText {
+			command := strings.ToLower(strings.TrimSpace(string(frame.payload)))
+			switch command {
+			case "ping":
+				payload := []byte("manual ping " + strconv.FormatInt(time.Now().UnixNano(), 10))
+				if len(payload) > 125 {
+					payload = payload[:125]
+				}
+				if err := sendPingFrame(c.ctx, payload); err != nil {
+					log.Printf("error sending manual ping to %s: %v\n", c.remoteAddr, err)
+					if err := sendCloseFrame(c.ctx, closeStatusGoingAway, []byte(pingReasonSendFailure)); err != nil {
+						log.Printf("error sending close after manual ping failure to %s: %v\n", c.remoteAddr, err)
+					}
+					return
+				}
+				c.ctx.expectPong(payload, pongTimeout, func() {
+					if err := sendCloseFrame(c.ctx, closeStatusInternalError, []byte(pingReasonTimeout)); err != nil {
+						log.Printf("error sending close after manual ping timeout to %s: %v\n", c.remoteAddr, err)
+					}
+					c.close()
+				})
+				continue
+			case "close":
+				if err := sendCloseFrame(c.ctx, closeStatusNormalClosure, []byte("client requested close")); err != nil {
+					log.Printf("error sending requested close to %s: %v\n", c.remoteAddr, err)
+				}
+				return
+			}
+
+			payload := append([]byte(nil), frame.payload...)
+			select {
+			case c.hub.broadcast <- broadcastMessage{sender: c, payload: payload}:
+			case <-c.ctx.closed:
+				return
+			}
+		}
+	}
+}
+
+func (c *client) writePump() {
+	for {
+		select {
+		case msg, ok := <-c.send:
+			if !ok {
+				return
+			}
+			if err := sendTextFrame(c.ctx, msg); err != nil {
+				log.Printf("error writing to %s: %v\n", c.remoteAddr, err)
+				c.close()
+				return
+			}
+		case <-c.ctx.closed:
+			return
+		}
+	}
+}
+
+func (c *client) close() {
+	c.once.Do(func() {
+		c.hub.unregister <- c
+	})
+}
+
+type hub struct {
+	register   chan *client
+	unregister chan *client
+	broadcast  chan broadcastMessage
+	clients    map[*client]struct{}
+}
+
+func newHub() *hub {
+	return &hub{
+		register:   make(chan *client),
+		unregister: make(chan *client),
+		broadcast:  make(chan broadcastMessage),
+		clients:    make(map[*client]struct{}),
+	}
+}
+
+func (h *hub) run() {
+	for {
+		select {
+		case client := <-h.register:
+			h.clients[client] = struct{}{}
+			log.Printf("client registered: %s (total: %d)\n", client.remoteAddr, len(h.clients))
+		case client := <-h.unregister:
+			if _, ok := h.clients[client]; ok {
+				h.dropClient(client, "unregister")
+			}
+		case message := <-h.broadcast:
+			h.dispatch(message)
+		}
+	}
+}
+
+func (h *hub) dispatch(msg broadcastMessage) {
+	for client := range h.clients {
+		select {
+		case client.send <- msg.payload:
+		default:
+			h.dropClient(client, "outbound queue full")
+		}
+	}
+}
+
+func (h *hub) dropClient(client *client, reason string) {
+	if _, ok := h.clients[client]; !ok {
+		return
+	}
+	delete(h.clients, client)
+	close(client.send)
+	client.ctx.shutdown()
+	_ = client.ctx.conn.Close()
+	log.Printf("client %s disconnected: %s (total: %d)\n", client.remoteAddr, reason, len(h.clients))
+}
+
 func main() {
+	hub := newHub()
+	go hub.run()
+
 	defer log.Println("Program ended")
 	log.Println("Starting server on port 8080")
 	listener, err := net.Listen("tcp", ":8080")
@@ -229,15 +431,13 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		go handleConn(conn)
+		go handleConn(conn, hub)
 	}
 }
 
-func handleConn(conn net.Conn) {
-	defer conn.Close()
-	defer log.Println("Connection closed from", conn.RemoteAddr())
-	log.Println("New connection established from", conn.RemoteAddr())
-
+func handleConn(conn net.Conn, hub *hub) {
+	remoteAddr := conn.RemoteAddr().String()
+	log.Println("New connection established from", remoteAddr)
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
 
@@ -245,11 +445,12 @@ func handleConn(conn net.Conn) {
 	if !checkWebsocketConnection(httpRequest) {
 		writer.WriteString("HTTP/1.1 400 Bad Request\r\n\r\n")
 		writer.Flush()
-		log.Println("Websocket connection not detected from", conn.RemoteAddr())
+		log.Println("Websocket connection not detected from", remoteAddr)
+		_ = conn.Close()
 		return
 	}
 
-	log.Println("Websocket connection detected from", conn.RemoteAddr())
+	log.Println("Websocket connection detected from", remoteAddr)
 
 	accept := calculateWebSocketAccept(httpRequest)
 	writer.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
@@ -260,96 +461,12 @@ func handleConn(conn net.Conn) {
 	writer.Flush()
 
 	ctx := newConnectionContext(conn, reader, writer)
-	defer ctx.shutdown()
+	client := newClient(ctx, hub)
 
-	var closeOnce sync.Once
-	triggerClose := func(status uint16, reason string) {
-		closeOnce.Do(func() {
-			if err := sendCloseFrame(ctx, status, []byte(reason)); err != nil {
-				log.Println("error sending close frame:", err)
-			}
-		})
-	}
+	hub.register <- client
+	client.start()
 
-	ctx.startPingLoop(pingInterval, pongTimeout, func(reason string) {
-		log.Printf("ping watchdog triggered (%s) for %s\n", reason, conn.RemoteAddr())
-		switch reason {
-		case pingReasonSendFailure:
-			triggerClose(closeStatusGoingAway, reason)
-		case pingReasonTimeout:
-			triggerClose(closeStatusInternalError, reason)
-		default:
-			triggerClose(closeStatusInternalError, reason)
-		}
-	})
-
-	for {
-		websocketFrame, err := getWebSocketFrame(ctx.reader)
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				log.Println("error reading websocket frame:", err)
-			}
-			return
-		}
-		if err := validateWebSocketFrame(websocketFrame); err != nil {
-			log.Println("invalid websocket frame:", err)
-			triggerClose(closeStatusProtocolError, err.Error())
-			return
-		}
-
-		switch websocketFrame.opcode {
-		case webSocketOpcodeClose:
-			ctx.markCloseReceived()
-			if err := handleCloseHandshake(ctx, websocketFrame); err != nil {
-				log.Println("error during close handshake:", err)
-			}
-			return
-		case webSocketOpcodePing:
-			if err := handlePing(ctx, websocketFrame); err != nil {
-				log.Println("error handling ping frame:", err)
-				triggerClose(closeStatusInternalError, err.Error())
-				return
-			}
-			continue
-		case webSocketOpcodePong:
-			ctx.handlePong(websocketFrame.payload)
-			continue
-		}
-
-		if ctx.isClosing() {
-			continue
-		}
-
-		if websocketFrame.opcode == webSocketOpcodeText {
-			command := strings.ToLower(strings.TrimSpace(string(websocketFrame.payload)))
-			switch command {
-			case "ping":
-				payload := []byte("manual ping " + strconv.FormatInt(time.Now().UnixNano(), 10))
-				if len(payload) > 125 {
-					payload = payload[:125]
-				}
-				if err := sendPingFrame(ctx, payload); err != nil {
-					log.Println("error sending ping frame:", err)
-					triggerClose(closeStatusGoingAway, pingReasonSendFailure)
-					return
-				}
-				ctx.expectPong(payload, pongTimeout, func() {
-					triggerClose(closeStatusInternalError, pingReasonTimeout)
-				})
-				continue
-			case "close":
-				triggerClose(closeStatusNormalClosure, "client requested close")
-				return
-			}
-		}
-
-		websocketFrameAnswer := createWebSocketFrameAnswer(websocketFrame)
-		if err := sendWebSocketFrame(ctx, websocketFrameAnswer); err != nil {
-			log.Println("error writing websocket frame:", err)
-			triggerClose(closeStatusGoingAway, "write failure")
-			return
-		}
-	}
+	log.Println("Connection closed from", remoteAddr)
 }
 
 func handleHTTPHandshake(reader *bufio.Reader) HTTPRequest {
@@ -498,19 +615,6 @@ func validateWebSocketFrame(frame WebSocketFrame) error {
 	return nil
 }
 
-func createWebSocketFrameAnswer(websocketFrame WebSocketFrame) WebSocketFrame {
-	frame := WebSocketFrame{}
-	frame.fin = true
-	frame.rsv1 = false
-	frame.rsv2 = false
-	frame.rsv3 = false
-	frame.opcode = websocketFrame.opcode
-	frame.mask = false
-	frame.payload = append([]byte(nil), websocketFrame.payload...)
-	frame.payloadLength = len(frame.payload)
-	return frame
-}
-
 func handleCloseHandshake(ctx *connectionContext, frame WebSocketFrame) error {
 	payload, payloadErr := buildCloseResponsePayload(frame.payload)
 	if !ctx.hasCloseSent() {
@@ -558,6 +662,17 @@ func sendPingFrame(ctx *connectionContext, payload []byte) error {
 	return sendWebSocketFrame(ctx, frame)
 }
 
+func sendTextFrame(ctx *connectionContext, payload []byte) error {
+	frame := WebSocketFrame{
+		fin:           true,
+		opcode:        webSocketOpcodeText,
+		mask:          false,
+		payload:       append([]byte(nil), payload...),
+		payloadLength: len(payload),
+	}
+	return sendWebSocketFrame(ctx, frame)
+}
+
 func sendCloseFrame(ctx *connectionContext, status uint16, reason []byte) error {
 	ctx.stateMu.Lock()
 	if ctx.closeSent {
@@ -592,6 +707,10 @@ func sendCloseFrame(ctx *connectionContext, status uint16, reason []byte) error 
 func sendWebSocketFrame(ctx *connectionContext, frame WebSocketFrame) error {
 	ctx.writeMu.Lock()
 	defer ctx.writeMu.Unlock()
+
+	if err := ctx.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return err
+	}
 
 	payloadLength := len(frame.payload)
 	headers := make([]byte, 2)
