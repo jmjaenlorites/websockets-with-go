@@ -1,64 +1,51 @@
-# 🧩 Hito 2 — Decodificación de Frames y Echo
+# 🧩 Hito 3 — Control Frames, Heartbeats y Cierre Limpio
 
 ## 🎯 Objetivo
-El propósito de este hito es implementar la lógica para leer, decodificar y responder a los **frames de WebSocket**. Un frame es la unidad básica de datos en el protocolo WebSocket y tiene una estructura binaria específica que debemos interpretar.
-
-En este hito, leeremos los frames que nos envíe el cliente, los decodificaremos y responderemos con un "eco", es decir, enviaremos de vuelta el mismo contenido.
+Implementar la coreografía completa de control en un servidor WebSocket escrito “a pulso”: gestionar frames `ping`, `pong` y `close`, vigilar el estado de la conexión y garantizar cierres robustos sin enviar datos una vez iniciada la secuencia de apagado.
 
 ## 🧠 Qué se aprende en este hito
-- Cómo leer y parsear la **estructura binaria de un frame** de WebSocket.
-- Interpretar los bits clave de la cabecera: `FIN`, `OPCODE`, `MASK` y `Payload length`.
-- Manejar las **longitudes de payload extendidas** (cuando el campo de 7 bits no es suficiente).
-- Leer la **clave de enmascaramiento** (`masking key`) que los clientes deben usar.
-- Aplicar la operación `XOR` para **desenmascarar el payload** y obtener los datos originales.
-- Construir un frame de respuesta sin enmascarar (`MASK=0`), como requiere el protocolo para los mensajes del servidor.
-- Mantener la conexión abierta para un intercambio continuo de mensajes.
+- Diferenciar el flujo de datos (`Text / Binary`) del de control (`Ping`, `Pong`, `Close`).
+- Construir un **watchdog** que emite `Ping` periódicos, espera el `Pong` en un timeout configurable y reacciona si falla.
+- Responder automáticamente a `Ping` con `Pong` reutilizando el payload enmascarado por el cliente.
+- Iniciar y completar la coreografía de cierre: enviar `Close` con código y razón, esperar la respuesta, cancelar timers y evitar escribir tras entrar en `closing`.
+- Modelar el estado de la conexión (`closing`, `closed`) y coordinar escrituras concurrentes mediante un contexto compartido con mutex y temporizadores.
 
 ## ⚙️ Estructura del proyecto
-La estructura no cambia respecto al hito anterior. Toda la lógica reside en `main.go`.
-
 ```
 websockets-with-go/
 ├── go.mod
-├── main.go       # Lógica del servidor, handshake y decodificación de frames
+├── main.go   # Handshake + frames + control frames + watchdog de cierre
 └── README.md
 ```
 
 ## 🚀 Comportamiento esperado
-1. El servidor completa el handshake de WebSocket como en el hito anterior.
-2. Tras el handshake, el servidor entra en un bucle para leer frames de datos.
-3. Por cada frame recibido del cliente:
-    a. Lee y decodifica la cabecera del frame.
-    b. Extrae la longitud del payload y la masking key.
-    c. Lee el payload y lo desenmascara aplicando el algoritmo XOR.
-    d. Construye un nuevo frame de texto (`OPCODE=1`) con el mismo payload.
-    e. Envía el nuevo frame al cliente.
-4. La conexión permanece abierta, permitiendo múltiples intercambios de mensajes.
+1. Tras el handshake, el servidor entra en un bucle que distingue control/data.
+2. Frames `Ping` → `Pong` inmediato con el mismo payload y reinicio del watchdog.
+3. Frames `Pong` → validación del payload para cancelar el timeout pendiente.
+4. Frames `Close` → respuesta única con `Close`, armado de timer de espera (`closeWaitTimeout`) y fin de la conexión.
+5. Un `ping loop` servidor envía `Ping` cada `pingInterval`, espera `Pong` (`pongTimeout`) y provoca un cierre limpio si no llega o si falla la escritura.
+6. Comandos de texto especiales (`ping`, `close`) permiten disparar manualmente esas acciones desde clientes como `wscat`.
+7. Una vez en estado `closing`, sólo se procesan frames de control; el resto se ignora para respetar la RFC.
 
 ## 🧪 Cómo probarlo
-Puedes usar `wscat` para conectar con el servidor. Una vez conectado, cualquier texto que escribas y envíes deberá ser devuelto por el servidor.
-
-En una terminal, ejecuta el servidor:
-```bash
-go run main.go
-```
-
-En otra terminal, conéctate con `wscat`:
-```bash
-wscat -c ws://localhost:8080/
-```
-
-Salida esperada en `wscat`:
-```
-Connected (press CTRL+C to quit)
-> hola
-< hola
-> este es un mensaje de prueba
-< este es un mensaje de prueba
-```
+1. Arranca el servidor:
+   ```bash
+   go run .
+   ```
+2. Conéctate con `wscat`:
+   ```bash
+   npx wscat -c ws://localhost:8080
+   ```
+3. Pruebas sugeridas:
+   - Envía texto cualquiera → el servidor lo devuelve (eco).
+   - Envía `ping` → observarás un `Pong` inmediato y el `Ping` emitido por el servidor.
+   - Envía `close` → la conexión se cerrará con código 1000 y sin más tráfico posterior.
+   - Espera sin actividad → cada 30 s el servidor envía un `Ping`; cierra abruptamente la terminal para ver el cierre forzado por watchdog.
 
 ## 🧱 Qué viene después
-En el **Hito 3**:
-- Implementaremos un **hub central** para gestionar múltiples clientes.
-- Reenviaremos los mensajes de un cliente a todos los demás clientes conectados (broadcast).
-- Manejaremos la conexión y desconexión de clientes de forma segura.
+- Añadir soporte para múltiples clientes y un hub de broadcast.
+- Implementar autenticación o canales temáticos sobre la misma infraestructura.
+- Explorar fragmentación de frames, extensiones (permessage-deflate) o TLS.
+
+---
+Este hito completa la parte “viva” del protocolo WebSocket: desde aquí, el foco se puede desplazar a la coordinación de varios clientes o a la integración con aplicaciones reales.
