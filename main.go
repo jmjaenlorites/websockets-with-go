@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,8 +10,209 @@ import (
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+const (
+	webSocketOpcodeText  = 0x1
+	webSocketOpcodeClose = 0x8
+	webSocketOpcodePing  = 0x9
+	webSocketOpcodePong  = 0xA
+)
+
+const (
+	closeStatusNormalClosure uint16 = 1000
+	closeStatusGoingAway     uint16 = 1001
+	closeStatusProtocolError uint16 = 1002
+	closeStatusInternalError uint16 = 1011
+)
+
+const (
+	pingInterval     = 30 * time.Second
+	pongTimeout      = 10 * time.Second
+	closeWaitTimeout = 5 * time.Second
+)
+
+const (
+	pingReasonSendFailure = "ping send failure"
+	pingReasonTimeout     = "pong timeout"
+)
+
+type WebSocketFrame struct {
+	fin           bool
+	rsv1          bool
+	rsv2          bool
+	rsv3          bool
+	opcode        int
+	mask          bool
+	payloadLength int
+	maskingKey    [4]byte
+	payload       []byte
+}
+
+type HTTPRequest struct {
+	httpMethod  string
+	httpURL     string
+	httpVersion string
+	headers     map[string]string
+}
+
+type connectionContext struct {
+	conn   net.Conn
+	reader *bufio.Reader
+	writer *bufio.Writer
+
+	writeMu sync.Mutex
+
+	stateMu         sync.Mutex
+	closeSent       bool
+	closeReceived   bool
+	awaitingPong    bool
+	lastPingPayload []byte
+
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	pongTimer  *time.Timer
+	closeTimer *time.Timer
+}
+
+func newConnectionContext(conn net.Conn, reader *bufio.Reader, writer *bufio.Writer) *connectionContext {
+	return &connectionContext{
+		conn:   conn,
+		reader: reader,
+		writer: writer,
+		closed: make(chan struct{}),
+	}
+}
+
+func (c *connectionContext) shutdown() {
+	c.closeOnce.Do(func() {
+		c.stateMu.Lock()
+		if c.pongTimer != nil {
+			c.pongTimer.Stop()
+			c.pongTimer = nil
+		}
+		if c.closeTimer != nil {
+			c.closeTimer.Stop()
+			c.closeTimer = nil
+		}
+		c.stateMu.Unlock()
+		close(c.closed)
+	})
+}
+
+func (c *connectionContext) isClosing() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.closeSent || c.closeReceived
+}
+
+func (c *connectionContext) hasCloseSent() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.closeSent
+}
+
+func (c *connectionContext) markCloseSent() {
+	c.stateMu.Lock()
+	c.closeSent = true
+	c.stateMu.Unlock()
+}
+
+func (c *connectionContext) markCloseReceived() {
+	c.stateMu.Lock()
+	c.closeReceived = true
+	c.stateMu.Unlock()
+}
+
+func (c *connectionContext) expectPong(payload []byte, timeout time.Duration, onTimeout func()) {
+	if timeout <= 0 {
+		return
+	}
+	c.stateMu.Lock()
+	c.awaitingPong = true
+	c.lastPingPayload = append(c.lastPingPayload[:0], payload...)
+	if c.pongTimer != nil {
+		c.pongTimer.Stop()
+	}
+	c.pongTimer = time.AfterFunc(timeout, onTimeout)
+	c.stateMu.Unlock()
+}
+
+func (c *connectionContext) handlePong(payload []byte) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if !c.awaitingPong {
+		return
+	}
+	if len(c.lastPingPayload) == 0 || bytes.Equal(payload, c.lastPingPayload) {
+		c.awaitingPong = false
+		c.lastPingPayload = c.lastPingPayload[:0]
+		if c.pongTimer != nil {
+			c.pongTimer.Stop()
+			c.pongTimer = nil
+		}
+	}
+}
+
+func (c *connectionContext) startCloseWaitTimer(duration time.Duration) {
+	if duration <= 0 {
+		return
+	}
+	c.stateMu.Lock()
+	if c.closeTimer != nil {
+		c.closeTimer.Stop()
+	}
+	c.closeTimer = time.AfterFunc(duration, func() {
+		_ = c.conn.Close()
+		c.shutdown()
+	})
+	c.stateMu.Unlock()
+}
+
+func (c *connectionContext) cancelCloseWaitTimer() {
+	c.stateMu.Lock()
+	if c.closeTimer != nil {
+		c.closeTimer.Stop()
+		c.closeTimer = nil
+	}
+	c.stateMu.Unlock()
+}
+
+func (c *connectionContext) startPingLoop(interval, timeout time.Duration, onFailure func(string)) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if c.isClosing() {
+					continue
+				}
+				payload := []byte(strconv.FormatInt(time.Now().UnixNano(), 10))
+				if len(payload) > 125 {
+					payload = payload[:125]
+				}
+				if err := sendPingFrame(c, payload); err != nil {
+					onFailure(pingReasonSendFailure)
+					return
+				}
+				c.expectPong(payload, timeout, func() {
+					onFailure(pingReasonTimeout)
+				})
+			case <-c.closed:
+				return
+			}
+		}
+	}()
+}
 
 func main() {
 	defer log.Println("Program ended")
@@ -32,14 +234,13 @@ func main() {
 }
 
 func handleConn(conn net.Conn) {
-	defer conn.Close() // defer is used to close the connection after the function returns
+	defer conn.Close()
 	defer log.Println("Connection closed from", conn.RemoteAddr())
 	log.Println("New connection established from", conn.RemoteAddr())
 
 	reader := bufio.NewReader(conn)
 	writer := bufio.NewWriter(conn)
 
-	// Check if the connection is a websocket connection
 	httpRequest := handleHTTPHandshake(reader)
 	if !checkWebsocketConnection(httpRequest) {
 		writer.WriteString("HTTP/1.1 400 Bad Request\r\n\r\n")
@@ -50,7 +251,6 @@ func handleConn(conn net.Conn) {
 
 	log.Println("Websocket connection detected from", conn.RemoteAddr())
 
-	// Send handshake response
 	accept := calculateWebSocketAccept(httpRequest)
 	writer.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
 	writer.WriteString("Upgrade: websocket\r\n")
@@ -59,20 +259,94 @@ func handleConn(conn net.Conn) {
 	writer.WriteString("\r\n")
 	writer.Flush()
 
-	// Keep connection alive
+	ctx := newConnectionContext(conn, reader, writer)
+	defer ctx.shutdown()
+
+	var closeOnce sync.Once
+	triggerClose := func(status uint16, reason string) {
+		closeOnce.Do(func() {
+			if err := sendCloseFrame(ctx, status, []byte(reason)); err != nil {
+				log.Println("error sending close frame:", err)
+			}
+		})
+	}
+
+	ctx.startPingLoop(pingInterval, pongTimeout, func(reason string) {
+		log.Printf("ping watchdog triggered (%s) for %s\n", reason, conn.RemoteAddr())
+		switch reason {
+		case pingReasonSendFailure:
+			triggerClose(closeStatusGoingAway, reason)
+		case pingReasonTimeout:
+			triggerClose(closeStatusInternalError, reason)
+		default:
+			triggerClose(closeStatusInternalError, reason)
+		}
+	})
+
 	for {
-		websocketFrame, err := getWebSocketFrame(reader)
+		websocketFrame, err := getWebSocketFrame(ctx.reader)
 		if err != nil {
-			log.Println("error reading websocket frame:", err)
+			if !errors.Is(err, io.EOF) {
+				log.Println("error reading websocket frame:", err)
+			}
 			return
 		}
 		if err := validateWebSocketFrame(websocketFrame); err != nil {
 			log.Println("invalid websocket frame:", err)
+			triggerClose(closeStatusProtocolError, err.Error())
 			return
 		}
+
+		switch websocketFrame.opcode {
+		case webSocketOpcodeClose:
+			ctx.markCloseReceived()
+			if err := handleCloseHandshake(ctx, websocketFrame); err != nil {
+				log.Println("error during close handshake:", err)
+			}
+			return
+		case webSocketOpcodePing:
+			if err := handlePing(ctx, websocketFrame); err != nil {
+				log.Println("error handling ping frame:", err)
+				triggerClose(closeStatusInternalError, err.Error())
+				return
+			}
+			continue
+		case webSocketOpcodePong:
+			ctx.handlePong(websocketFrame.payload)
+			continue
+		}
+
+		if ctx.isClosing() {
+			continue
+		}
+
+		if websocketFrame.opcode == webSocketOpcodeText {
+			command := strings.ToLower(strings.TrimSpace(string(websocketFrame.payload)))
+			switch command {
+			case "ping":
+				payload := []byte("manual ping " + strconv.FormatInt(time.Now().UnixNano(), 10))
+				if len(payload) > 125 {
+					payload = payload[:125]
+				}
+				if err := sendPingFrame(ctx, payload); err != nil {
+					log.Println("error sending ping frame:", err)
+					triggerClose(closeStatusGoingAway, pingReasonSendFailure)
+					return
+				}
+				ctx.expectPong(payload, pongTimeout, func() {
+					triggerClose(closeStatusInternalError, pingReasonTimeout)
+				})
+				continue
+			case "close":
+				triggerClose(closeStatusNormalClosure, "client requested close")
+				return
+			}
+		}
+
 		websocketFrameAnswer := createWebSocketFrameAnswer(websocketFrame)
-		if err := sendWebSocketFrame(writer, websocketFrameAnswer); err != nil {
+		if err := sendWebSocketFrame(ctx, websocketFrameAnswer); err != nil {
 			log.Println("error writing websocket frame:", err)
+			triggerClose(closeStatusGoingAway, "write failure")
 			return
 		}
 	}
@@ -121,13 +395,6 @@ func handleHTTPHandshake(reader *bufio.Reader) HTTPRequest {
 	return HTTPRequest{httpMethod: httpMethod, httpURL: httpURL, httpVersion: httpVersion, headers: headers}
 }
 
-type HTTPRequest struct {
-	httpMethod  string
-	httpURL     string
-	httpVersion string
-	headers     map[string]string
-}
-
 func checkWebsocketConnection(httpRequest HTTPRequest) bool {
 	if httpRequest.httpMethod != "GET" {
 		return false
@@ -152,36 +419,24 @@ func checkWebsocketConnection(httpRequest HTTPRequest) bool {
 
 func calculateWebSocketAccept(httpRequest HTTPRequest) string {
 	accept := httpRequest.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	accept_hash := sha1.Sum([]byte(accept))
-	return base64.StdEncoding.EncodeToString(accept_hash[:])
-}
-
-type WebSocketFrame struct {
-	fin           bool // 1 bit => 1 es que es el ultimo frame de la secuencia; 0 es que hay mas frames
-	rsv1          bool
-	rsv2          bool
-	rsv3          bool
-	opcode        int
-	mask          bool    // 1 bit => cliente->servidor = 1; servidor->cliente = 0;
-	payloadLength int     // 7 bits => 0-125: payloadLength; 126: 16 bits; 127: 64 bits
-	maskingKey    [4]byte // Solo si mask = 1; 4 bytes => 32 bits
-	payload       []byte  // Enmascarado si mask = 1
+	acceptHash := sha1.Sum([]byte(accept))
+	return base64.StdEncoding.EncodeToString(acceptHash[:])
 }
 
 func getWebSocketFrame(reader *bufio.Reader) (WebSocketFrame, error) {
 	frame := WebSocketFrame{}
-	websocketFrameBytes := make([]byte, 2)
-	if _, err := io.ReadFull(reader, websocketFrameBytes); err != nil {
+	header := make([]byte, 2)
+	if _, err := io.ReadFull(reader, header); err != nil {
 		return WebSocketFrame{}, err
 	}
 
-	frame.fin = (websocketFrameBytes[0] & 0x80) != 0
-	frame.rsv1 = (websocketFrameBytes[0] & 0x40) != 0
-	frame.rsv2 = (websocketFrameBytes[0] & 0x20) != 0
-	frame.rsv3 = (websocketFrameBytes[0] & 0x10) != 0
-	frame.opcode = int(websocketFrameBytes[0] & 0x0F)
-	frame.mask = (websocketFrameBytes[1] & 0x80) != 0
-	frame.payloadLength = int(websocketFrameBytes[1] & 0x7F)
+	frame.fin = (header[0] & 0x80) != 0
+	frame.rsv1 = (header[0] & 0x40) != 0
+	frame.rsv2 = (header[0] & 0x20) != 0
+	frame.rsv3 = (header[0] & 0x10) != 0
+	frame.opcode = int(header[0] & 0x0F)
+	frame.mask = (header[1] & 0x80) != 0
+	frame.payloadLength = int(header[1] & 0x7F)
 
 	switch frame.payloadLength {
 	case 126:
@@ -227,6 +482,19 @@ func validateWebSocketFrame(frame WebSocketFrame) error {
 	if !frame.mask {
 		return errors.New("client frame is not masked")
 	}
+	if frame.opcode == webSocketOpcodeClose {
+		if frame.payloadLength == 1 {
+			return errors.New("close frame payload length 1 is invalid")
+		}
+		if frame.payloadLength > 125 {
+			return errors.New("close frame payload exceeds 125 bytes")
+		}
+	}
+	if frame.opcode == webSocketOpcodePing || frame.opcode == webSocketOpcodePong {
+		if frame.payloadLength > 125 {
+			return errors.New("control frame payload exceeds 125 bytes")
+		}
+	}
 	return nil
 }
 
@@ -238,75 +506,180 @@ func createWebSocketFrameAnswer(websocketFrame WebSocketFrame) WebSocketFrame {
 	frame.rsv3 = false
 	frame.opcode = websocketFrame.opcode
 	frame.mask = false
-	frame.payloadLength = websocketFrame.payloadLength
-	frame.payload = websocketFrame.payload
+	frame.payload = append([]byte(nil), websocketFrame.payload...)
+	frame.payloadLength = len(frame.payload)
 	return frame
 }
 
-func sendWebSocketFrame(writer *bufio.Writer, frame WebSocketFrame) error {
-	headers := make([]byte, 2)
-	tempByte := byte(0)
-	if frame.fin {
-		tempByte |= 0x80
-	}
-	if frame.rsv1 {
-		tempByte |= 0x40
-	}
-	if frame.rsv2 {
-		tempByte |= 0x20
-	}
-	if frame.rsv3 {
-		tempByte |= 0x10
-	}
-	tempByte |= byte(frame.opcode)
-	headers[0] = tempByte
-
-	tempByte = 0
-	if frame.mask {
-		tempByte |= 0x80
-	}
-	switch {
-	case frame.payloadLength <= 125:
-		tempByte |= byte(frame.payloadLength)
-		headers[1] = tempByte
-		if _, err := writer.Write(headers); err != nil {
+func handleCloseHandshake(ctx *connectionContext, frame WebSocketFrame) error {
+	payload, payloadErr := buildCloseResponsePayload(frame.payload)
+	if !ctx.hasCloseSent() {
+		closeFrame := WebSocketFrame{
+			fin:           true,
+			opcode:        webSocketOpcodeClose,
+			mask:          false,
+			payload:       payload,
+			payloadLength: len(payload),
+		}
+		if err := sendWebSocketFrame(ctx, closeFrame); err != nil {
 			return err
 		}
-	case frame.payloadLength <= 65535:
-		tempByte |= 126
-		headers[1] = tempByte
-		if _, err := writer.Write(headers); err != nil {
+		ctx.markCloseSent()
+		ctx.startCloseWaitTimer(closeWaitTimeout)
+	} else {
+		ctx.cancelCloseWaitTimer()
+	}
+	return payloadErr
+}
+
+func handlePing(ctx *connectionContext, frame WebSocketFrame) error {
+	payload := append([]byte(nil), frame.payload...)
+	pongFrame := WebSocketFrame{
+		fin:           true,
+		opcode:        webSocketOpcodePong,
+		mask:          false,
+		payload:       payload,
+		payloadLength: len(payload),
+	}
+	return sendWebSocketFrame(ctx, pongFrame)
+}
+
+func sendPingFrame(ctx *connectionContext, payload []byte) error {
+	if len(payload) > 125 {
+		payload = payload[:125]
+	}
+	frame := WebSocketFrame{
+		fin:           true,
+		opcode:        webSocketOpcodePing,
+		mask:          false,
+		payload:       append([]byte(nil), payload...),
+		payloadLength: len(payload),
+	}
+	return sendWebSocketFrame(ctx, frame)
+}
+
+func sendCloseFrame(ctx *connectionContext, status uint16, reason []byte) error {
+	ctx.stateMu.Lock()
+	if ctx.closeSent {
+		ctx.stateMu.Unlock()
+		return nil
+	}
+	ctx.closeSent = true
+	ctx.stateMu.Unlock()
+
+	reasonLen := len(reason)
+	if reasonLen > 123 {
+		reasonLen = 123
+	}
+	payload := make([]byte, 2+reasonLen)
+	binary.BigEndian.PutUint16(payload[:2], status)
+	copy(payload[2:], reason[:reasonLen])
+
+	frame := WebSocketFrame{
+		fin:           true,
+		opcode:        webSocketOpcodeClose,
+		mask:          false,
+		payload:       payload,
+		payloadLength: len(payload),
+	}
+	if err := sendWebSocketFrame(ctx, frame); err != nil {
+		return err
+	}
+	ctx.startCloseWaitTimer(closeWaitTimeout)
+	return nil
+}
+
+func sendWebSocketFrame(ctx *connectionContext, frame WebSocketFrame) error {
+	ctx.writeMu.Lock()
+	defer ctx.writeMu.Unlock()
+
+	payloadLength := len(frame.payload)
+	headers := make([]byte, 2)
+	firstByte := byte(0)
+	if frame.fin {
+		firstByte |= 0x80
+	}
+	if frame.rsv1 {
+		firstByte |= 0x40
+	}
+	if frame.rsv2 {
+		firstByte |= 0x20
+	}
+	if frame.rsv3 {
+		firstByte |= 0x10
+	}
+	firstByte |= byte(frame.opcode & 0x0F)
+	headers[0] = firstByte
+
+	secondByte := byte(0)
+	if frame.mask {
+		secondByte |= 0x80
+	}
+
+	switch {
+	case payloadLength <= 125:
+		secondByte |= byte(payloadLength)
+		headers[1] = secondByte
+		if _, err := ctx.writer.Write(headers); err != nil {
+			return err
+		}
+	case payloadLength <= 65535:
+		secondByte |= 126
+		headers[1] = secondByte
+		if _, err := ctx.writer.Write(headers); err != nil {
 			return err
 		}
 		extended := make([]byte, 2)
-		binary.BigEndian.PutUint16(extended, uint16(frame.payloadLength))
-		if _, err := writer.Write(extended); err != nil {
+		binary.BigEndian.PutUint16(extended, uint16(payloadLength))
+		if _, err := ctx.writer.Write(extended); err != nil {
 			return err
 		}
 	default:
-		tempByte |= 127
-		headers[1] = tempByte
-		if _, err := writer.Write(headers); err != nil {
+		secondByte |= 127
+		headers[1] = secondByte
+		if _, err := ctx.writer.Write(headers); err != nil {
 			return err
 		}
 		extended := make([]byte, 8)
-		binary.BigEndian.PutUint64(extended, uint64(frame.payloadLength))
-		if _, err := writer.Write(extended); err != nil {
+		binary.BigEndian.PutUint64(extended, uint64(payloadLength))
+		if _, err := ctx.writer.Write(extended); err != nil {
 			return err
 		}
 	}
 
 	if frame.mask {
-		if _, err := writer.Write(frame.maskingKey[:]); err != nil {
+		if _, err := ctx.writer.Write(frame.maskingKey[:]); err != nil {
 			return err
 		}
 	}
 
-	if frame.payloadLength > 0 {
-		if _, err := writer.Write(frame.payload); err != nil {
+	if payloadLength > 0 {
+		if _, err := ctx.writer.Write(frame.payload); err != nil {
 			return err
 		}
 	}
 
-	return writer.Flush()
+	return ctx.writer.Flush()
+}
+
+func buildCloseResponsePayload(received []byte) ([]byte, error) {
+	switch len(received) {
+	case 0:
+		payload := make([]byte, 2)
+		binary.BigEndian.PutUint16(payload, closeStatusNormalClosure)
+		return payload, nil
+	case 1:
+		payload := make([]byte, 2)
+		binary.BigEndian.PutUint16(payload, closeStatusProtocolError)
+		return payload, errors.New("close frames cannot carry a single-byte payload")
+	default:
+		if len(received) > 125 {
+			payload := make([]byte, 2)
+			binary.BigEndian.PutUint16(payload, closeStatusProtocolError)
+			return payload, errors.New("close frame payload exceeds allowed size")
+		}
+		payload := make([]byte, len(received))
+		copy(payload, received)
+		return payload, nil
+	}
 }
