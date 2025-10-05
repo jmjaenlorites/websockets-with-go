@@ -46,6 +46,8 @@ const (
 	writeWait         = 10 * time.Second
 )
 
+const defaultRoom = "lobby"
+
 type WebSocketFrame struct {
 	fin           bool
 	rsv1          bool
@@ -230,14 +232,16 @@ type client struct {
 	send       chan []byte
 	once       sync.Once
 	remoteAddr string
+	room       string
 }
 
-func newClient(ctx *connectionContext, hub *hub) *client {
+func newClient(ctx *connectionContext, hub *hub, room string) *client {
 	return &client{
 		ctx:        ctx,
 		hub:        hub,
 		send:       make(chan []byte, outboundQueueSize),
 		remoteAddr: ctx.conn.RemoteAddr().String(),
+		room:       room,
 	}
 }
 
@@ -365,6 +369,7 @@ type hub struct {
 	unregister chan *client
 	broadcast  chan broadcastMessage
 	clients    map[*client]struct{}
+	rooms      map[string]map[*client]struct{}
 }
 
 func newHub() *hub {
@@ -373,18 +378,23 @@ func newHub() *hub {
 		unregister: make(chan *client),
 		broadcast:  make(chan broadcastMessage),
 		clients:    make(map[*client]struct{}),
+		rooms:      make(map[string]map[*client]struct{}),
 	}
 }
 
 func (h *hub) run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.clients[client] = struct{}{}
-			log.Printf("client registered: %s (total: %d)\n", client.remoteAddr, len(h.clients))
-		case client := <-h.unregister:
-			if _, ok := h.clients[client]; ok {
-				h.dropClient(client, "unregister")
+		case cl := <-h.register:
+			h.clients[cl] = struct{}{}
+			if _, ok := h.rooms[cl.room]; !ok {
+				h.rooms[cl.room] = make(map[*client]struct{})
+			}
+			h.rooms[cl.room][cl] = struct{}{}
+			log.Printf("client registered: %s room=%s (total: %d room:%d)\n", cl.remoteAddr, cl.room, len(h.clients), len(h.rooms[cl.room]))
+		case cl := <-h.unregister:
+			if _, ok := h.clients[cl]; ok {
+				h.dropClient(cl, "unregister")
 			}
 		case message := <-h.broadcast:
 			h.dispatch(message)
@@ -393,7 +403,12 @@ func (h *hub) run() {
 }
 
 func (h *hub) dispatch(msg broadcastMessage) {
-	for client := range h.clients {
+	room := msg.sender.room
+	roomClients, ok := h.rooms[room]
+	if !ok {
+		return
+	}
+	for client := range roomClients {
 		select {
 		case client.send <- msg.payload:
 		default:
@@ -407,10 +422,16 @@ func (h *hub) dropClient(client *client, reason string) {
 		return
 	}
 	delete(h.clients, client)
+	if roomClients, ok := h.rooms[client.room]; ok {
+		delete(roomClients, client)
+		if len(roomClients) == 0 {
+			delete(h.rooms, client.room)
+		}
+	}
 	close(client.send)
 	client.ctx.shutdown()
 	_ = client.ctx.conn.Close()
-	log.Printf("client %s disconnected: %s (total: %d)\n", client.remoteAddr, reason, len(h.clients))
+	log.Printf("client %s disconnected: %s room=%s (total: %d)\n", client.remoteAddr, reason, client.room, len(h.clients))
 }
 
 func main() {
@@ -460,13 +481,34 @@ func handleConn(conn net.Conn, hub *hub) {
 	writer.WriteString("\r\n")
 	writer.Flush()
 
+	room := roomFromRequest(httpRequest)
 	ctx := newConnectionContext(conn, reader, writer)
-	client := newClient(ctx, hub)
+	client := newClient(ctx, hub, room)
 
 	hub.register <- client
 	client.start()
 
 	log.Println("Connection closed from", remoteAddr)
+}
+
+func roomFromRequest(req HTTPRequest) string {
+	path := req.httpURL
+	if path == "" {
+		return defaultRoom
+	}
+	if idx := strings.Index(path, "?"); idx != -1 {
+		path = path[:idx]
+	}
+	path = strings.Trim(path, "/")
+	if path == "" {
+		return defaultRoom
+	}
+	segments := strings.Split(path, "/")
+	room := strings.TrimSpace(segments[0])
+	if room == "" {
+		return defaultRoom
+	}
+	return strings.ToLower(room)
 }
 
 func handleHTTPHandshake(reader *bufio.Reader) HTTPRequest {
