@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -60,13 +61,20 @@ func handleConn(conn net.Conn) {
 
 	// Keep connection alive
 	for {
-		websocketFrame := getWebSocketFrame(reader)
-		if !validateWebSocketFrame(websocketFrame) {
-			log.Fatal("Invalid websocket frame")
+		websocketFrame, err := getWebSocketFrame(reader)
+		if err != nil {
+			log.Println("error reading websocket frame:", err)
+			return
+		}
+		if err := validateWebSocketFrame(websocketFrame); err != nil {
+			log.Println("invalid websocket frame:", err)
 			return
 		}
 		websocketFrameAnswer := createWebSocketFrameAnswer(websocketFrame)
-		sendWebSocketFrame(writer, websocketFrameAnswer)
+		if err := sendWebSocketFrame(writer, websocketFrameAnswer); err != nil {
+			log.Println("error writing websocket frame:", err)
+			return
+		}
 	}
 }
 
@@ -77,7 +85,7 @@ func handleHTTPHandshake(reader *bufio.Reader) HTTPRequest {
 		if err == io.EOF {
 			return HTTPRequest{}
 		} else if err != nil {
-			log.Fatal(err)
+			log.Println("error reading handshake:", err)
 			return HTTPRequest{}
 		}
 		fullMessage += message
@@ -89,17 +97,25 @@ func handleHTTPHandshake(reader *bufio.Reader) HTTPRequest {
 	log.Println("HTTP request:", fullMessage)
 
 	lines := strings.Split(fullMessage, "\r\n")
-	httpMethod := strings.Split(lines[0], " ")[0]
-	httpURL := strings.Split(lines[0], " ")[1]
-	httpVersion := strings.Split(lines[0], " ")[2]
+	requestLineParts := strings.Split(lines[0], " ")
+	if len(requestLineParts) < 3 {
+		log.Println("invalid HTTP request line")
+		return HTTPRequest{}
+	}
+	httpMethod := requestLineParts[0]
+	httpURL := requestLineParts[1]
+	httpVersion := requestLineParts[2]
 
 	headers := make(map[string]string)
 	for _, line := range lines[1:] {
 		if line == "\r\n" || line == "" {
 			break
 		}
-		header := strings.Split(line, ": ")
-		headers[header[0]] = header[1]
+		header := strings.SplitN(line, ":", 2)
+		if len(header) != 2 {
+			continue
+		}
+		headers[strings.TrimSpace(header[0])] = strings.TrimSpace(header[1])
 	}
 
 	return HTTPRequest{httpMethod: httpMethod, httpURL: httpURL, httpVersion: httpVersion, headers: headers}
@@ -119,10 +135,10 @@ func checkWebsocketConnection(httpRequest HTTPRequest) bool {
 	if httpRequest.httpVersion != "HTTP/1.1" {
 		return false
 	}
-	if httpRequest.headers["Upgrade"] != "websocket" {
+	if !strings.EqualFold(httpRequest.headers["Upgrade"], "websocket") {
 		return false
 	}
-	if httpRequest.headers["Connection"] != "Upgrade" {
+	if !strings.Contains(strings.ToLower(httpRequest.headers["Connection"]), "upgrade") {
 		return false
 	}
 	if httpRequest.headers["Sec-WebSocket-Key"] == "" {
@@ -152,13 +168,11 @@ type WebSocketFrame struct {
 	payload       []byte  // Enmascarado si mask = 1
 }
 
-func getWebSocketFrame(reader *bufio.Reader) WebSocketFrame {
+func getWebSocketFrame(reader *bufio.Reader) (WebSocketFrame, error) {
 	frame := WebSocketFrame{}
 	websocketFrameBytes := make([]byte, 2)
-	_, err := reader.Read(websocketFrameBytes)
-	if err != nil {
-		log.Fatal(err)
-		return WebSocketFrame{}
+	if _, err := io.ReadFull(reader, websocketFrameBytes); err != nil {
+		return WebSocketFrame{}, err
 	}
 
 	frame.fin = (websocketFrameBytes[0] & 0x80) != 0
@@ -171,52 +185,49 @@ func getWebSocketFrame(reader *bufio.Reader) WebSocketFrame {
 
 	switch frame.payloadLength {
 	case 126:
-		payloadLengthBytes := make([]byte, 2)
-		_, err := reader.Read(payloadLengthBytes)
-		if err != nil {
-			log.Fatal(err)
-			return WebSocketFrame{}
+		lengthBytes := make([]byte, 2)
+		if _, err := io.ReadFull(reader, lengthBytes); err != nil {
+			return WebSocketFrame{}, err
 		}
-		frame.payloadLength = int(binary.BigEndian.Uint16(payloadLengthBytes))
+		frame.payloadLength = int(binary.BigEndian.Uint16(lengthBytes))
 	case 127:
-		payloadLengthBytes := make([]byte, 8)
-		_, err := reader.Read(payloadLengthBytes)
-		if err != nil {
-			log.Fatal(err)
-			return WebSocketFrame{}
+		lengthBytes := make([]byte, 8)
+		if _, err := io.ReadFull(reader, lengthBytes); err != nil {
+			return WebSocketFrame{}, err
 		}
-		frame.payloadLength = int(binary.BigEndian.Uint64(payloadLengthBytes))
+		frame.payloadLength = int(binary.BigEndian.Uint64(lengthBytes))
 	}
 
 	if frame.mask {
-		maskingKeyBytes := make([]byte, 4)
-		_, err = reader.Read(maskingKeyBytes)
-		frame.maskingKey = [4]byte{maskingKeyBytes[0], maskingKeyBytes[1], maskingKeyBytes[2], maskingKeyBytes[3]}
-		if err != nil {
-			log.Fatal(err)
-			return WebSocketFrame{}
+		if _, err := io.ReadFull(reader, frame.maskingKey[:]); err != nil {
+			return WebSocketFrame{}, err
 		}
 	}
+
 	frame.payload = make([]byte, frame.payloadLength)
-	_, err = reader.Read(frame.payload)
-	if err != nil {
-		log.Fatal(err)
-		return WebSocketFrame{}
+	if frame.payloadLength > 0 {
+		if _, err := io.ReadFull(reader, frame.payload); err != nil {
+			return WebSocketFrame{}, err
+		}
 	}
 
 	if frame.mask {
 		for i := 0; i < frame.payloadLength; i++ {
-			frame.payload[i] = frame.payload[i] ^ frame.maskingKey[i%4]
+			frame.payload[i] ^= frame.maskingKey[i%4]
 		}
 	}
-	return frame
+
+	return frame, nil
 }
 
-func validateWebSocketFrame(frame WebSocketFrame) bool {
+func validateWebSocketFrame(frame WebSocketFrame) error {
 	if !frame.fin {
-		return false
+		return errors.New("fragmented frames are not supported")
 	}
-	return true
+	if !frame.mask {
+		return errors.New("client frame is not masked")
+	}
+	return nil
 }
 
 func createWebSocketFrameAnswer(websocketFrame WebSocketFrame) WebSocketFrame {
@@ -232,8 +243,8 @@ func createWebSocketFrameAnswer(websocketFrame WebSocketFrame) WebSocketFrame {
 	return frame
 }
 
-func sendWebSocketFrame(writer *bufio.Writer, frame WebSocketFrame) {
-	websocketFrameBytes := make([]byte, 2)
+func sendWebSocketFrame(writer *bufio.Writer, frame WebSocketFrame) error {
+	headers := make([]byte, 2)
 	tempByte := byte(0)
 	if frame.fin {
 		tempByte |= 0x80
@@ -248,42 +259,54 @@ func sendWebSocketFrame(writer *bufio.Writer, frame WebSocketFrame) {
 		tempByte |= 0x10
 	}
 	tempByte |= byte(frame.opcode)
-	websocketFrameBytes[0] = tempByte
-	
-	// Second byte
-	tempByte = byte(0)
+	headers[0] = tempByte
+
+	tempByte = 0
 	if frame.mask {
 		tempByte |= 0x80
 	}
-	if frame.payloadLength > 125 {
-		if frame.payloadLength > 65535 {
-			tempByte |= 0x7F
-			payloadLengthBytes := make([]byte, 8)
-			binary.BigEndian.PutUint64(payloadLengthBytes, uint64(frame.payloadLength))
-			websocketFrameBytes = append(websocketFrameBytes, payloadLengthBytes...)
-
-		} else {
-			tempByte |= 0x7E
-			payloadLengthBytes := make([]byte, 2)
-			binary.BigEndian.PutUint16(payloadLengthBytes, uint16(frame.payloadLength))
-			websocketFrameBytes = append(websocketFrameBytes, payloadLengthBytes...)
-		}
-	} else {
+	switch {
+	case frame.payloadLength <= 125:
 		tempByte |= byte(frame.payloadLength)
-	}
-	websocketFrameBytes[1] = tempByte
-
-	if frame.mask {
-		websocketFrameBytes = append(websocketFrameBytes, frame.maskingKey[:]...)
-	}
-	if frame.mask {
-		for i := 0; i < frame.payloadLength; i++ {
-			frame.payload[i] = frame.payload[i] ^ frame.maskingKey[i%4]
+		headers[1] = tempByte
+		if _, err := writer.Write(headers); err != nil {
+			return err
+		}
+	case frame.payloadLength <= 65535:
+		tempByte |= 126
+		headers[1] = tempByte
+		if _, err := writer.Write(headers); err != nil {
+			return err
+		}
+		extended := make([]byte, 2)
+		binary.BigEndian.PutUint16(extended, uint16(frame.payloadLength))
+		if _, err := writer.Write(extended); err != nil {
+			return err
+		}
+	default:
+		tempByte |= 127
+		headers[1] = tempByte
+		if _, err := writer.Write(headers); err != nil {
+			return err
+		}
+		extended := make([]byte, 8)
+		binary.BigEndian.PutUint64(extended, uint64(frame.payloadLength))
+		if _, err := writer.Write(extended); err != nil {
+			return err
 		}
 	}
-	websocketFrameBytes = append(websocketFrameBytes, frame.payload...)
 
-	writer.Write(websocketFrameBytes)
+	if frame.mask {
+		if _, err := writer.Write(frame.maskingKey[:]); err != nil {
+			return err
+		}
+	}
 
-	writer.Flush()
+	if frame.payloadLength > 0 {
+		if _, err := writer.Write(frame.payload); err != nil {
+			return err
+		}
+	}
+
+	return writer.Flush()
 }
